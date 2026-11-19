@@ -7,7 +7,7 @@
 Summary: Issabel First Boot Setup
 Name:    issabel-firstboot
 Version: 6.0.0
-Release: 13
+Release: 14
 License: GPL
 Group:   Applications/System
 Source0: issabel-%{modname}-%{version}.tar.gz
@@ -62,9 +62,12 @@ mkdir -p $RPM_BUILD_ROOT/usr/share/issabel-firstboot/
 mkdir -p $RPM_BUILD_ROOT/usr/bin/
 mkdir -p $RPM_BUILD_ROOT/usr/sbin/
 mkdir -p $RPM_BUILD_ROOT/usr/local/sbin/
+mkdir -p $RPM_BUILD_ROOT%{_unitdir}
 cp issabel-firstboot $RPM_BUILD_ROOT/etc/init.d/
 cp activate-firewall $RPM_BUILD_ROOT/usr/share/issabel-firstboot/
 chmod 755 $RPM_BUILD_ROOT/usr/share/issabel-firstboot/activate-firewall
+cp issabel-firewall.service $RPM_BUILD_ROOT%{_unitdir}/
+chmod 644 $RPM_BUILD_ROOT%{_unitdir}/issabel-firewall.service
 cp change-passwords issabel-admin-passwords $RPM_BUILD_ROOT/usr/bin/
 cp issabel-patreon $RPM_BUILD_ROOT/usr/bin/
 cp generate_self_signed.sh $RPM_BUILD_ROOT/usr/local/sbin
@@ -83,10 +86,9 @@ After=asterisk.service
 [Service]
 Type=oneshot
 ExecStartPre=-/usr/bin/dmesg -D
-# La activacion del firewall va primero y con el prefijo `-`: es independiente
-# de que el asistente de contraseñas termine bien, y un fallo suyo no debe
-# dejar la unidad en failed ni impedir el resto del primer arranque.
-ExecStart=-/usr/share/issabel-firstboot/activate-firewall
+# La activacion del firewall no vive aca: la hace issabel-firewall.service en
+# cada arranque, sin tty y sin depender de que este asistente termine. Esta
+# unidad solo pide las contraseñas iniciales.
 ExecStart=/usr/bin/bash -c "chvt 2 && /usr/bin/issabel-admin-passwords --init"
 # ExecStopPost runs whether the start succeeded or not, so a failing install_amp
 # or password prompt no longer leaves the console on tty2 with kernel messages
@@ -107,6 +109,10 @@ TTYVHangup=yes
 WantedBy=default.target
 ISSABELFIRSTBOOT
     systemctl enable issabel-firstboot.service
+    # El firewall se activa en cada arranque por su propia unidad, sin tty y
+    # sin esperar al asistente de contraseñas. security la arranca ademas en
+    # su %post cuando se instala sobre un sistema vivo.
+    systemctl enable issabel-firewall.service
     # The asterisk RPM uses systemctl preset, and Rocky's preset policy leaves
     # the unit disabled. Firstboot needs it running for install_amp, and the
     # PBX needs it on every boot.
@@ -213,6 +219,12 @@ if [ $1 -eq 2 ] ; then
     touch /var/lock/subsys/issabel-firstboot
 fi
 
+%preun
+if [ $1 -eq 0 ] ; then
+    systemctl disable issabel-firewall.service >/dev/null 2>&1 || true
+    systemctl daemon-reload >/dev/null 2>&1 || true
+fi
+
 %clean
 rm -rf $RPM_BUILD_ROOT
 
@@ -222,12 +234,24 @@ rm -rf $RPM_BUILD_ROOT
 %dir %{_localstatedir}/spool/issabel-mysqldbscripts/
 /usr/share/issabel-firstboot/compat-dbscripts/02-asteriskuser-password.sql
 %attr(755, root, root) /usr/share/issabel-firstboot/activate-firewall
+%attr(644, root, root) %{_unitdir}/issabel-firewall.service
 /usr/bin/change-passwords
 /usr/bin/issabel-admin-passwords
 /usr/bin/issabel-patreon
 %attr(755, root, root) /usr/local/sbin/generate_self_signed.sh
 
 %changelog
+* Thu Nov 19 2026 Issabel Foundation <info@issabel.org> - 6.0.0-14
+- Activate the firewall from a dedicated issabel-firewall.service unit that
+  runs on every boot, instead of the firstboot unit that needs tty2. A system
+  without a usable /dev/tty2, or a firstboot run that had already happened
+  before security was installed, was left without firewall.
+- The activation script now waits for iptables.db, respects an explicit
+  deactivation, reloads when the database says active but the ISSABEL chains
+  are missing (failed iptables restore), and writes the real fwconfig error to
+  audit.log and the journal instead of discarding it.
+- Serialize concurrent activations with flock.
+
 * Wed Nov 18 2026 Issabel Foundation <info@issabel.org> - 6.0.0-13
 - Run the firewall activation from the systemd unit. The activation added in
   the previous release lived only in the SysV init script, so on EL10 it was

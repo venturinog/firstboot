@@ -19,8 +19,9 @@ start() {
     /usr/bin/issabel-admin-passwords --init
     ret=$?
 
-    # Activacion del firewall en el primer arranque. El script es el mismo que
-    # ejecuta la unidad systemd; en EL10 esta rama de init.d es la de respaldo.
+    # Activacion del firewall como respaldo sin systemd. En EL10 la hace
+    # issabel-firewall.service en cada arranque; esta rama de init.d solo se
+    # usa cuando no hay systemd.
     if [ -x /usr/share/issabel-firstboot/activate-firewall ]; then
         /usr/share/issabel-firstboot/activate-firewall
     fi

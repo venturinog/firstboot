@@ -1,0 +1,17 @@
+[Unit]
+Description=Issabel firewall activation
+# Sin ConditionPathExists la unidad no arranca si security no esta instalado;
+# si la base quedo diferida al primer arranque, el proximo boot la encuentra.
+ConditionPathExists=/var/www/db/iptables.db
+Wants=network.target
+After=network.target iptables.service ipset.service fail2ban.service
+
+[Service]
+Type=oneshot
+# No usa tty: la activacion no depende de que exista /dev/tty2. El script es
+# idempotente y respeta una desactivacion explicita del administrador.
+ExecStart=/usr/share/issabel-firstboot/activate-firewall
+RemainAfterExit=no
+
+[Install]
+WantedBy=multi-user.target

@@ -1,52 +1,138 @@
-#!/bin/bash
+#!/usr/bin/bash
 #
-# Activa el firewall de Issabel en el primer arranque.
+# Activa el firewall de Issabel al arrancar.
 #
-# Lo llama el arranque (la unidad systemd o, sin systemd, el init script) una
-# vez por boot. Solo hace algo cuando la base dice que el firewall nunca se
-# activo (tmp_execute.first_time=1) y el administrador no lo desactivo a
-# proposito (deactivated=0). fwconfig --load solo construye cadenas con
-# first_time=0, asi que el flag se baja antes de cargar; si la carga falla se
-# restaura para reintentar en el proximo arranque.
+# Lo ejecuta `issabel-firewall.service` en cada boot y, como respaldo, el init
+# script de firstboot en sistemas sin systemd. No depende de la consola: la
+# unidad no usa tty, asi que funciona igual en una maquina con VGA, en una
+# consola serial o en un VPS sin tty2.
+#
+# Solo hace algo cuando la base dice que el firewall nunca se activo
+# (tmp_execute.first_time=1) o cuando la base dice que esta activo pero las
+# cadenas no estan cargadas (por ejemplo, un iptables.service que no restauro
+# el ruleset). Respeta una desactivacion explicita (deactivated=1).
+#
+# `fwconfig --load` solo construye cadenas con first_time=0, asi que el flag se
+# baja antes de cargar. Si la carga falla, se retiran las cadenas y el flag
+# vuelve a 1 para reintentar en el proximo arranque; el error real queda en
+# /var/log/issabel/audit.log y en el journal.
 
 set -u
 
 FWCONFIG=/usr/share/issabel/privileged/fwconfig
 FWDB=/var/www/db/iptables.db
 AUDIT=/var/log/issabel/audit.log
+LOCK=/run/issabel-firewall-activate.lock
+DB_WAIT=15
 
-[ -f "$FWCONFIG" ] && [ -f "$FWDB" ] || exit 0
+# Dos caminos pueden coincidir (la unidad y el init script, o una activacion
+# manual mientras corre la unidad). El lock evita dos --load simultaneos.
+if command -v flock >/dev/null 2>&1; then
+    exec 9>"$LOCK" 2>/dev/null || exit 0
+    flock -w 60 9 || exit 0
+fi
+
+audit() {
+    local result="$1"
+    local msg="${2:-}"
+    [ -d "$(dirname "$AUDIT")" ] || return 0
+    if [ -n "$msg" ]; then
+        msg=$(printf '%s' "$msg" | tr '\n\r' '  ' | cut -c1-400)
+        printf '%s FIREWALL system: firewall.enable result=%s msg=%s from local.\n' \
+            "$(date '+%Y-%m-%d %H:%M:%S')" "$result" "$msg" >> "$AUDIT" 2>/dev/null || true
+    else
+        printf '%s FIREWALL system: firewall.enable result=%s from local.\n' \
+            "$(date '+%Y-%m-%d %H:%M:%S')" "$result" >> "$AUDIT" 2>/dev/null || true
+    fi
+}
+
+# En el primer arranque la base puede tardar en aparecer si el script de
+# instalacion de security quedo diferido. Se espera un tiempo acotado y, si no
+# esta, se deja para el proximo arranque: la unidad corre en todos los boots.
+waited=0
+while [ ! -f "$FWDB" ] && [ "$waited" -lt "$DB_WAIT" ]; do
+    sleep 1
+    waited=$((waited + 1))
+done
+
+if [ ! -x "$FWCONFIG" ] || [ ! -f "$FWDB" ]; then
+    audit skip "firewall database is not available"
+    exit 0
+fi
 
 first=$(sqlite3 "$FWDB" "SELECT first_time FROM tmp_execute LIMIT 1" 2>/dev/null)
-# Ya activado, o todavia no instalado: no se repite en cada boot.
-[ "$first" = "1" ] || exit 0
+# Tabla todavia no creada (instalacion diferida): se reintenta en el proximo
+# arranque. `first_time` ya vale 1 en el esquema de instalacion.
+if [ -z "$first" ]; then
+    audit skip "tmp_execute is not available yet"
+    exit 0
+fi
 
 # La columna se agrego en 6.0.0-28. En una base anterior al version_sql se
 # asume 0 (nunca desactivado).
 deactivated=$(sqlite3 "$FWDB" "SELECT deactivated FROM tmp_execute LIMIT 1" 2>/dev/null)
-[ "$deactivated" = "1" ] && exit 0
+if [ "$deactivated" = "1" ]; then
+    audit skip "firewall deactivated by the administrator"
+    exit 0
+fi
 
-audit() {
-    [ -d "$(dirname "$AUDIT")" ] || return 0
-    printf '%s FIREWALL system: firewall.enable result=%s from local.\n' \
-        "$(date '+%Y-%m-%d %H:%M:%S')" "$1" >> "$AUDIT" 2>/dev/null || true
-}
+# Ya activo: no se vuelve a cargar en cada boot.
+if [ "$first" = "0" ] && "$FWCONFIG" --isactive >/dev/null 2>&1; then
+    exit 0
+fi
 
 # fwconfig solo crea las cadenas cuando first_time=0.
 if ! sqlite3 "$FWDB" "UPDATE tmp_execute SET first_time=0, exec_in_sys=0" 2>/dev/null; then
-    echo "Firewall not activated: the database could not be updated."
+    audit error "the firewall state could not be updated"
+    echo "Firewall not activated: the database could not be updated." >&2
     exit 1
 fi
 
-if ! "$FWCONFIG" --load >/dev/null 2>&1; then
+output=$("$FWCONFIG" --load 2>&1)
+rc=$?
+if [ "$rc" -ne 0 ]; then
     # No se deja una activacion a medias: se retiran las cadenas y el flag
     # vuelve a 1 para que el proximo arranque lo reintente.
     "$FWCONFIG" --flush --force >/dev/null 2>&1 || true
     sqlite3 "$FWDB" "UPDATE tmp_execute SET first_time=1, exec_in_sys=0" 2>/dev/null || true
-    audit error
-    echo "Firewall could not be activated. Use Security > Firewall Rules."
+    audit error "$output"
+    [ -n "$output" ] && printf '%s\n' "$output" >&2
+    echo "Firewall could not be activated. Use Security > Firewall Rules." >&2
     exit 1
 fi
+
+# Guarda de SSH: si sshd escucha en un puerto que no esta cubierto por una
+# regla ACCEPT de la base, se abre solo para este arranque. Evita que una
+# activacion automatica (ISO, dnf o reboot) corte la sesion del administrador
+# cuando cambio el puerto de SSH y todavia no lo agrego al firewall. La regla
+# es de runtime: el proximo --load la reemplaza y la guarda vuelve a correr.
+ssh_ports=$(ss -H -ltnp 2>/dev/null | awk '/"sshd"/ {n=split($4,a,":"); print a[n]}' | grep -E '^[0-9]+$' | sort -u)
+if [ -z "$ssh_ports" ]; then
+    ssh_ports=$(awk '/^[[:space:]]*Port[[:space:]]+/ {print $2}' /etc/ssh/sshd_config 2>/dev/null | grep -E '^[0-9]+$' | sort -u)
+fi
+[ -z "$ssh_ports" ] && ssh_ports=22
+for port in $ssh_ports; do
+    covered=$(sqlite3 "$FWDB" "SELECT COUNT(*) FROM filter f JOIN port p ON f.dport=p.id \
+        WHERE f.activated=1 AND f.family='inet' AND f.traffic='INPUT' AND f.protocol='TCP' AND f.target='ACCEPT' \
+        AND p.details='$port'" 2>/dev/null)
+    if [ "${covered:-0}" = "0" ]; then
+        if /usr/sbin/iptables -w -C ISSABEL_INPUT -p tcp --dport "$port" -j ACCEPT >/dev/null 2>&1 || \
+           /usr/sbin/iptables -w -I ISSABEL_INPUT 1 -p tcp --dport "$port" -j ACCEPT >/dev/null 2>&1; then
+            audit ok "SSH port $port was not covered by the rules; allowed for this boot"
+            echo "SSH port $port was not in the rule set; allowed for this boot." >&2
+        fi
+    fi
+    # IPv6 es opt-in: solo se toca ip6tables si el operador lo encendio.
+    if "$FWCONFIG" --isactive6 >/dev/null 2>&1; then
+        covered6=$(sqlite3 "$FWDB" "SELECT COUNT(*) FROM filter f JOIN port p ON f.dport=p.id \
+            WHERE f.activated=1 AND f.family='inet6' AND f.traffic='INPUT' AND f.protocol='TCP' \
+            AND f.target='ACCEPT' AND p.details='$port'" 2>/dev/null)
+        if [ "${covered6:-0}" = "0" ]; then
+            /usr/sbin/ip6tables -w -C ISSABEL_INPUT -p tcp --dport "$port" -j ACCEPT >/dev/null 2>&1 || \
+                /usr/sbin/ip6tables -w -I ISSABEL_INPUT 1 -p tcp --dport "$port" -j ACCEPT >/dev/null 2>&1 || true
+        fi
+    fi
+done
 
 # Snapshot del estado aplicado, como activateFirewall() en la GUI: es la base
 # de "Descartar cambios".
