@@ -7,7 +7,7 @@
 Summary: Issabel First Boot Setup
 Name:    issabel-firstboot
 Version: 6.0.0
-Release: 14
+Release: 15
 License: GPL
 Group:   Applications/System
 Source0: issabel-%{modname}-%{version}.tar.gz
@@ -241,6 +241,16 @@ rm -rf $RPM_BUILD_ROOT
 %attr(755, root, root) /usr/local/sbin/generate_self_signed.sh
 
 %changelog
+* Fri Nov 20 2026 Issabel Foundation <info@issabel.org> - 6.0.0-15
+- Activate the firewall again after `issabel-admin-passwords --init` applies
+  the deferred database spool. issabel-firewall.service runs in
+  multi-user.target; when iptables.db was deferred it found no database, did
+  nothing, and the firewall stayed off until the next boot. The password init
+  now enables and starts the unit in the same boot, on the console and CLI
+  paths.
+- Retry `fwconfig --load` a couple of times when it fails with the xtables
+  lock while fail2ban is still applying its rules.
+
 * Thu Nov 19 2026 Issabel Foundation <info@issabel.org> - 6.0.0-14
 - Activate the firewall from a dedicated issabel-firewall.service unit that
   runs on every boot, instead of the firstboot unit that needs tty2. A system

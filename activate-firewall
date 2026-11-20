@@ -88,8 +88,26 @@ if ! sqlite3 "$FWDB" "UPDATE tmp_execute SET first_time=0, exec_in_sys=0" 2>/dev
     exit 1
 fi
 
-output=$("$FWCONFIG" --load 2>&1)
-rc=$?
+# Con -w en fwconfig la colision con fail2ban deberia esperar sola, pero si
+# queda un choque transitorio por el lock de xtables se reintenta antes de
+# darse por vencido (fail2ban sigue aplicando reglas aunque el servicio ya
+# figure activo).
+attempt=0
+while :; do
+    output=$("$FWCONFIG" --load 2>&1)
+    rc=$?
+    [ "$rc" -eq 0 ] && break
+    case "$output" in
+        *"xtables lock"*|*"Another app"*|*"Resource temporarily unavailable"*)
+            attempt=$((attempt + 1))
+            if [ "$attempt" -lt 3 ]; then
+                sleep 2
+                continue
+            fi
+            ;;
+    esac
+    break
+done
 if [ "$rc" -ne 0 ]; then
     # No se deja una activacion a medias: se retiran las cadenas y el flag
     # vuelve a 1 para que el proximo arranque lo reintente.
