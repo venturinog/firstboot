@@ -7,7 +7,7 @@
 Summary: Issabel First Boot Setup
 Name:    issabel-firstboot
 Version: 6.0.0
-Release: 15
+Release: 16
 License: GPL
 Group:   Applications/System
 Source0: issabel-%{modname}-%{version}.tar.gz
@@ -241,6 +241,22 @@ rm -rf $RPM_BUILD_ROOT
 %attr(755, root, root) /usr/local/sbin/generate_self_signed.sh
 
 %changelog
+* Tue Dec 01 2026 Issabel Foundation <info@issabel.org> - 6.0.0-16
+- Bound `fwconfig --load` in activate-firewall with `timeout 120` and give
+  issabel-firewall.service a `TimeoutStartSec`. A oneshot unit has no start
+  timeout by default, so a load that never returned kept the whole boot in
+  "activating" indefinitely.
+- Log the load output to the journal. It was captured with `$(... 2>&1)` and
+  only used when the process returned, so every error was lost precisely in
+  the case that matters: a load that never returns. With the timeout the dump
+  happens at the latest after 120 s.
+- Record `result=start` in the audit log before activating, so an activation
+  that never finishes leaves a trace.
+- Start the unit with `--no-block` from `issabel-admin-passwords`, so the
+  console wizard can ask for the admin password without waiting for the
+  firewall.
+- Run the deferred database spool with `timeout 300`.
+
 * Fri Nov 20 2026 Issabel Foundation <info@issabel.org> - 6.0.0-15
 - Activate the firewall again after `issabel-admin-passwords --init` applies
   the deferred database spool. issabel-firewall.service runs in

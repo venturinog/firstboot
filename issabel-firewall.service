@@ -12,6 +12,16 @@ Type=oneshot
 # idempotente y respeta una desactivacion explicita del administrador.
 ExecStart=/usr/share/issabel-firstboot/activate-firewall
 RemainAfterExit=no
+# En las unidades oneshot systemd deshabilita el timeout de arranque, asi que
+# una activacion que se queda esperando deja el arranque en "activating" para
+# siempre (no hay default que la corte). Se pone explicito y mas holgado que el
+# `timeout` de 120 s de activate-firewall: ese es el que informa bien y limpia,
+# esto solo evita que la unidad quede colgada si el script no llega a cortarse.
+TimeoutStartSec=180
+# Al vencer, SIGTERM al script y SIGKILL al resto del cgroup: el `php fwconfig`
+# del subshell muere aunque el bash principal haya quedado en un wait.
+KillMode=mixed
+TimeoutStopSec=30
 
 [Install]
 WantedBy=multi-user.target

@@ -88,15 +88,41 @@ if ! sqlite3 "$FWDB" "UPDATE tmp_execute SET first_time=0, exec_in_sys=0" 2>/dev
     exit 1
 fi
 
-# Con -w en fwconfig la colision con fail2ban deberia esperar sola, pero si
+# Se registra el intento antes de empezar: si el arranque se corta (timeout,
+# reinicio, apagon), sin esta linea el audit no muestra que se intento activar.
+audit start "activation started"
+
+# Con -w 5 en fwconfig la colision con fail2ban deberia esperar sola, pero si
 # queda un choque transitorio por el lock de xtables se reintenta antes de
 # darse por vencido (fail2ban sigue aplicando reglas aunque el servicio ya
 # figure activo).
+#
+# `timeout` es la red de seguridad: la unidad es oneshot y por eso systemd no
+# le aplica timeout de arranque; si `--load` se queda esperando a un
+# subsistema, el arranque entero queda en "activating" para siempre. Con esto
+# vuelve 124, se retiran las cadenas y el proximo arranque lo reintenta.
+#
+# La salida se guarda en un archivo en vez de capturarse con `$(...)` para
+# poder volcarla tambien al journal: antes todo ERR de fwconfig quedaba
+# encerrado en `$output` y se perdia justamente cuando el proceso no retornaba,
+# que es cuando mas se necesita. Con `timeout` el volcado ocurre a mas tardar
+# a los 120 s, en vez de nunca.
+LOAD_TIMEOUT=120
 attempt=0
 while :; do
-    output=$("$FWCONFIG" --load 2>&1)
+    loadlog=$(mktemp /tmp/issabel-fwload.XXXXXX) || loadlog=/tmp/issabel-fwload.$$
+    timeout "$LOAD_TIMEOUT" "$FWCONFIG" --load > "$loadlog" 2>&1
     rc=$?
+    output=$(cat "$loadlog" 2>/dev/null)
+    if [ -s "$loadlog" ]; then
+        cat "$loadlog" >&2
+    fi
+    rm -f "$loadlog"
     [ "$rc" -eq 0 ] && break
+    if [ "$rc" -eq 124 ]; then
+        output="fwconfig --load did not finish in ${LOAD_TIMEOUT}s"
+        break
+    fi
     case "$output" in
         *"xtables lock"*|*"Another app"*|*"Resource temporarily unavailable"*)
             attempt=$((attempt + 1))
@@ -111,7 +137,7 @@ done
 if [ "$rc" -ne 0 ]; then
     # No se deja una activacion a medias: se retiran las cadenas y el flag
     # vuelve a 1 para que el proximo arranque lo reintente.
-    "$FWCONFIG" --flush --force >/dev/null 2>&1 || true
+    timeout 60 "$FWCONFIG" --flush --force >/dev/null 2>&1 || true
     sqlite3 "$FWDB" "UPDATE tmp_execute SET first_time=1, exec_in_sys=0" 2>/dev/null || true
     audit error "$output"
     [ -n "$output" ] && printf '%s\n' "$output" >&2
